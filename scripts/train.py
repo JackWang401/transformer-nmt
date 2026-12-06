@@ -20,6 +20,8 @@ from transformer_nmt.checkpoint import (checkpoint_path, list_checkpoints, prune
                                        save_checkpoint)
 from transformer_nmt.config import config_to_dict, get_config
 from transformer_nmt.data import ParallelData
+from transformer_nmt.hub import (BackgroundUploader, download_file, ensure_repo, hub_status,
+                                 resolve_repo)
 from transformer_nmt.model import PAD, Transformer, count_params
 from transformer_nmt.training import label_smoothed_loss, lr_at
 
@@ -39,6 +41,40 @@ def evaluate(model, data, args, device, amp_dtype):
     return tot_nll / max(tot_tok, 1)
 
 
+def setup_hub(args):
+    """Periodic checkpoint backups to Hugging Face, so a crash or a deleted instance loses less.
+    Never stops training: without a token, or if the Hub can't be reached, it just warns."""
+    if args.hub_every <= 0:
+        return None
+    api, reason = hub_status()
+    if api is None:
+        print(f"[hub] checkpoint backups OFF: {reason}", flush=True)
+        return None
+    try:
+        repo = ensure_repo(api, resolve_repo(api, args.hub_repo, args.config))
+    except Exception as e:  # noqa: BLE001
+        print(f"[hub] WARNING: checkpoint backups OFF, can't use the Hugging Face repo: {e}", flush=True)
+        return None
+    print(f"[hub] backing up the newest checkpoint every {args.hub_every} steps to "
+          f"https://huggingface.co/{repo} (checkpoints/latest.pt)", flush=True)
+    return BackgroundUploader(api, repo)
+
+
+def restore_from_hub(uploader, save_dir):
+    """--resume on a fresh machine: fetch checkpoints/latest.pt from the Hub if there's nothing local."""
+    print(f"[hub] no local checkpoints; looking for a backup in {uploader.repo} ...", flush=True)
+    tmp = os.path.join(save_dir, "hub_latest.pt.download")
+    try:
+        if download_file(uploader.api, uploader.repo, "checkpoints/latest.pt", tmp) is None:
+            print("[hub] no backup found, starting from scratch", flush=True)
+            return
+        step = torch.load(tmp, map_location="cpu")["step"]
+        os.replace(tmp, checkpoint_path(save_dir, step))
+        print(f"[hub] restored the step-{step} checkpoint from the Hub", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"[hub] WARNING: could not restore from the Hub ({e}); starting from scratch", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="base", choices=["base", "big", "tiny"])
@@ -55,6 +91,10 @@ def main():
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--device", default=None)
+    ap.add_argument("--hub-repo", default=None,
+                    help="Hugging Face repo for checkpoint backups (default: $HF_REPO or <user>/transformer-nmt-<config>)")
+    ap.add_argument("--hub-every", type=int, default=10000,
+                    help="back up the newest checkpoint to the Hub every N steps (0 = off). Needs HF_TOKEN.")
     args = ap.parse_args()
 
     cfg = get_config(args.config)
@@ -73,6 +113,7 @@ def main():
         torch.backends.cudnn.allow_tf32 = True
     amp_dtype = torch.bfloat16 if args.precision == "bf16" else None
     os.makedirs(args.save, exist_ok=True)
+    uploader = setup_hub(args)
 
     train = ParallelData(args.data, "train")
     valid = ParallelData(args.data, "valid")
@@ -84,6 +125,8 @@ def main():
                            fused=device.type == "cuda")
 
     step, epoch = 0, 0
+    if args.resume and uploader and not list_checkpoints(args.save):
+        restore_from_hub(uploader, args.save)
     ckpts = list_checkpoints(args.save)
     if args.resume and ckpts:
         ck = torch.load(ckpts[-1], map_location=device)
@@ -151,11 +194,19 @@ def main():
                 save_checkpoint(path, model, opt, step, epoch, cfg, extra=vars(args))
                 prune_checkpoints(args.save, cfg.keep_last)
                 print(f"[save] {path}", flush=True)
+                if uploader and (step % args.hub_every < cfg.save_every or step == cfg.max_steps):
+                    files = {path: "checkpoints/latest.pt"}
+                    log = os.path.join(args.save, "train.log")
+                    if os.path.isfile(log):
+                        files[log] = "checkpoints/train.log"
+                    uploader.submit(files, f"Checkpoint at step {step}")
 
             if step >= cfg.max_steps:
                 done = True
                 break
         epoch += 1
+    if uploader:
+        uploader.wait()
     print(f"[done] {step} steps. Next: python scripts/average_checkpoints.py --dir {args.save} --last {cfg.avg_last}")
 
 
