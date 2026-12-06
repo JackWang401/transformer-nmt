@@ -1,0 +1,8 @@
+# Pinned-free runtime deps; `pip install -e .` installs the same set from pyproject.toml.
+# RTX 5090 (Blackwell, sm_120) needs PyTorch built with CUDA 12.8 or newer:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+torch>=2.7
+numpy
+sentencepiece>=0.2
+sacrebleu>=2.4
+datasets>=3.0

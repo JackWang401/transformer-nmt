@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "transformer-nmt"
+version = "0.1.0"
+description = "From-scratch reproduction of 'Attention Is All You Need' (Vaswani et al., 2017) on WMT14 En-De"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.7",        # RTX 50xx (Blackwell, sm_120) needs a CUDA 12.8+ build
+    "numpy",
+    "sentencepiece>=0.2",
+    "sacrebleu>=2.4",
+    "datasets>=3.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
